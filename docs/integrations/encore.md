@@ -1,6 +1,6 @@
 ---
 catalog_title: Encore
-catalog_description: Run ADK Go agents on Google Cloud, with APIs and infrastructure declared in code
+catalog_description: Run an ADK Go agent as an HTTP service locally and in your Google Cloud project
 catalog_icon: /integrations/assets/encore.png
 catalog_tags: ["data"]
 ---
@@ -11,404 +11,262 @@ catalog_tags: ["data"]
   <span class="lst-supported">Supported in ADK</span><span class="lst-go">Go</span>
 </div>
 
-[Encore](https://encore.dev) lets you run ADK Go agents on Google Cloud, with APIs and infrastructure declared in code. You declare databases, Pub/Sub topics and cron jobs in Go, and Encore runs them on your machine and provisions them in your Google Cloud project when you deploy. ADK sessions are stored in Postgres, and function tools can call your other services.
+Use the [Encore Cloud SDK v2](https://encore.dev/docs/go/primitives/services)
+to serve an ADK Go agent with Go's `net/http` package. ADK runs the agent.
+Encore starts the service locally, routes HTTP requests through a gateway,
+and supplies the model API key at runtime.
 
-![Diagram of application code going through Encore to Google Cloud resources such as databases, compute, cron jobs, secrets and messaging](assets/encore-diagram.png)
+![Encore provisions Google Cloud resources for the services and infrastructure your application declares](assets/encore-diagram.png)
 
 ## Use cases
 
-- **Agents in your product**: Serve chat or assistant features as APIs, with
-  conversation history in a Postgres database in your Google Cloud project.
-- **Agents that use your systems**: Give agents tools that call your other
-  Encore services like Go functions, with the networking between them set up
-  in your Google Cloud project.
-- **Background agents**: Run agents on a schedule or when an event arrives,
-  with the Pub/Sub topics set up in your Google Cloud project.
-
-## Overview
-
-With Encore, your ADK Go agent gets:
-
-- **Agent as an API**: The ADK runner is served from an Encore API endpoint.
-  Sessions use the ADK `session/database` store on an Encore Postgres database,
-  so conversations persist across requests and restarts.
-- **Tools that call your services**: A function tool can call another Encore
-  service's API as a plain Go function call.
-- **Scheduled and event-driven runs**: Cron jobs and Pub/Sub subscribers can
-  run the agent without a user request.
-- **Secrets**: The model API key is declared in code and set with the Encore
-  CLI.
-- **Tracing**: Each request is traced, including HTTP calls to the model
-  API, tool calls to other services and database queries, so you can see each
-  step of an agent turn, locally and in deployed environments.
-- **Preview environments**: Each pull request can get its own environment.
-
-## How it works
-
-You declare infrastructure as Go variables and annotations next to the code
-that uses it. Encore reads these declarations with
-[static analysis](https://encore.dev/docs/go/concepts/application-model), runs them
-on your machine with `encore run`, and provisions them in your project when you
-deploy:
-
-```go
-// A Postgres database with its migrations.
-var db = sqldb.NewDatabase("agent", sqldb.DatabaseConfig{Migrations: "./migrations"})
-
-// A Pub/Sub topic.
-var Events = pubsub.NewTopic[*Event]("events", pubsub.TopicConfig{
-	DeliveryGuarantee: pubsub.AtLeastOnce,
-})
-
-// Secrets, loaded at startup.
-var secrets struct {
-	GoogleAPIKey string
-}
-
-// A public API endpoint.
-//encore:api public method=POST path=/chat
-func Chat(ctx context.Context, p *ChatParams) (*ChatResponse, error) {
-	// ...
-}
-```
-
-When you deploy, each declaration maps to:
-
-| Declared in Go code | In your Google Cloud project |
-| --- | --- |
-| Services | Cloud Run or GKE |
-| SQL databases | Cloud SQL for PostgreSQL |
-| Pub/Sub topics and subscriptions | Pub/Sub |
-| Secrets | Secret Manager |
-| Cron jobs | No extra resources |
+- Add a chat route to a Go service while keeping its router and middleware.
+- Run an agent on your machine and test it with HTTP requests before
+  connecting a cloud account.
+- Deploy the service alongside your existing infrastructure. For persistent
+  conversations, you can use your existing session store or provision
+  [PostgreSQL with Encore](https://encore.dev/docs/go/primitives/databases).
 
 ## Prerequisites
 
-- Go 1.26.10 or later
-- [Encore CLI](https://encore.dev/docs/go/install)
-- An Encore account, created with `encore auth signup`, to set secrets and
-  deploy
-- Docker, to run Postgres locally
-- A [Gemini API key](https://aistudio.google.com/app/api-keys) (or any
-  [supported model](/agents/models/))
+- Go 1.27.4 or later for the SDK versions in this example
+- The [Encore CLI](https://encore.dev/docs/installation)
+- A [Gemini API key](https://aistudio.google.com/app/apikey)
+- `curl` and `openssl` for the local test
+
+The HTTP service runs locally. Each authorized chat request sends the
+prompt to the Gemini API and may incur charges.
 
 ## Installation
 
-Create an Encore app from the `hello-world` example and add ADK:
+Start a new Go module. If you have a Go application, start in its module
+directory and skip this first block.
 
 ```bash
-encore app create my-agent --example=hello-world --lang=go
-cd my-agent
-go get google.golang.org/adk/v2 gorm.io/driver/postgres gorm.io/gorm
+mkdir adk-encore && cd adk-encore
+go mod init example.com/adk-encore
 ```
 
-The app includes a `hello` service with a `World` API. The agent below calls it
-from a function tool.
+Install the two SDKs. Skip `encore app init` if your app already has an
+`encore.app.json` file.
+
+```bash
+go get google.golang.org/adk/v2@v2.11.0 sdk.encore.dev/v2@v2.0.6
+encore app init
+```
 
 ## Use with agent
 
-### 1. Add the session tables
+### 1. Route requests to the agent
 
-Encore applies migrations before the service starts, both with `encore run`
-and during deploys. The service connects with a role that can't create
-tables, so the tables for the ADK `session/database` store go in a migration.
-Create `agent/migrations/1_adk_sessions.up.sql` with this schema:
+Create these two files next to `go.mod`. The `api` gateway forwards only
+`/chat` to the `assistant` service. If your app already has a gateway and
+service, merge the route into the existing `expose` list and use your
+gateway's name.
 
-??? example "ADK session tables"
+```json title="encore.gateway.json"
+{
+  "name": "api"
+}
+```
 
-    ```sql title="agent/migrations/1_adk_sessions.up.sql"
-    CREATE TABLE sessions (
-        app_name TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        id TEXT NOT NULL,
-        state JSONB,
-        create_time TIMESTAMP(6) WITH TIME ZONE,
-        update_time TIMESTAMP(6) WITH TIME ZONE,
-        PRIMARY KEY (app_name, user_id, id)
-    );
+```json title="encore.service.json"
+{
+  "name": "assistant",
+  "lang": "go",
+  "api": {
+    "specs": [{ "name": "assistant", "type": "http", "prefix": "/" }],
+    "expose": [{ "gateway": "api", "path": "/chat" }]
+  }
+}
+```
 
-    CREATE TABLE events (
-        id TEXT NOT NULL,
-        app_name TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        session_id TEXT NOT NULL,
-        invocation_id TEXT,
-        author TEXT,
-        actions BYTEA,
-        long_running_tool_ids_json JSONB,
-        routes_json JSONB,
-        output_json JSONB,
-        node_info_json JSONB,
-        requested_input_json JSONB,
-        branch TEXT,
-        isolation_scope TEXT,
-        "timestamp" TIMESTAMP(6) WITH TIME ZONE,
-        content JSONB,
-        grounding_metadata JSONB,
-        custom_metadata JSONB,
-        usage_metadata JSONB,
-        citation_metadata JSONB,
-        input_transcription JSONB,
-        output_transcription JSONB,
-        partial BOOLEAN,
-        turn_complete BOOLEAN,
-        error_code TEXT,
-        error_message TEXT,
-        interrupted BOOLEAN,
-        PRIMARY KEY (id, app_name, user_id, session_id),
-        CONSTRAINT fk_sessions_events FOREIGN KEY (app_name, user_id, session_id) REFERENCES sessions (app_name, user_id, id) ON DELETE CASCADE
-    );
+### 2. Serve one agent turn per request
 
-    CREATE TABLE app_states (
-        app_name TEXT PRIMARY KEY,
-        state JSONB,
-        update_time TIMESTAMP(6) WITH TIME ZONE
-    );
+Save the following code as `main.go`. The handler accepts plain text and
+checks a bearer token before calling Gemini. `runner.NewInMemory` creates
+a fresh session store for each request, so prompts from different requests
+don't share history.
 
-    CREATE TABLE user_states (
-        app_name TEXT NOT NULL,
-        user_id TEXT NOT NULL,
-        state JSONB,
-        update_time TIMESTAMP(6) WITH TIME ZONE,
-        PRIMARY KEY (app_name, user_id)
-    );
-    ```
+For an existing `http.Handler`, register the chat route on your router and
+pass the router to `encore.Run` in place of `http.ListenAndServe`. You can
+reuse your existing ADK agent in `runTurn`.
 
-### 2. Create the agent service
-
-Create `agent/agent.go`. It declares the database and the API key secret, wraps
-the `hello.World` API as a function tool, and exposes a `/chat` endpoint that
-runs one turn:
-
-```go title="agent/agent.go"
-package agent
+```go title="main.go"
+package main
 
 import (
 	"context"
+	"crypto/subtle"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"strings"
 
-	"encore.app/hello"
-	"encore.dev/storage/sqldb"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/adk/v2/runner"
-	"google.golang.org/adk/v2/session"
-	"google.golang.org/adk/v2/session/database"
-	"google.golang.org/adk/v2/tool"
-	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
+	encore "sdk.encore.dev/v2"
+	"sdk.encore.dev/v2/secrets"
 )
 
-const appName = "assistant"
+var (
+	googleAPIKey = secrets.New[string]("GoogleAPIKey")
+	chatToken    = secrets.New[string]("ChatToken")
+)
 
-// A Postgres database. Runs in Docker locally and on Cloud SQL on GCP.
-var db = sqldb.NewDatabase("agent", sqldb.DatabaseConfig{Migrations: "./migrations"})
-
-// Secrets, loaded at startup and set with `encore secret set`.
-// On GCP they are stored in Secret Manager.
-var secrets struct {
-	GoogleAPIKey string
-}
-
-type greetArgs struct {
-	Name string `json:"name" jsonschema:"the name of the person to greet"`
-}
-
-type greetResult struct {
-	Message string `json:"message"`
-}
-
-// Makes this package a service. On GCP it runs on Cloud Run or GKE.
-//encore:service
-type Service struct {
-	runner   *runner.Runner
-	sessions session.Service
-}
-
-func initService() (*Service, error) {
-	ctx := context.Background()
-
-	sessions, err := database.NewSessionService(
-		postgres.New(postgres.Config{Conn: db.Stdlib()}),
-		&gorm.Config{},
-	)
-	if err != nil {
-		return nil, err
+func main() {
+	if googleAPIKey.Value() == "" || chatToken.Value() == "" {
+		log.Fatal("Set GoogleAPIKey and ChatToken before starting the service")
 	}
-
-	model, err := gemini.NewModel(ctx, "gemini-flash-latest", &genai.ClientConfig{
-		APIKey:  secrets.GoogleAPIKey,
+	model, err := gemini.NewModel(context.Background(), "gemini-flash-latest", &genai.ClientConfig{
+		APIKey:  googleAPIKey.Value(),
 		Backend: genai.BackendGeminiAPI,
 	})
 	if err != nil {
-		return nil, err
+		log.Fatal(err)
 	}
-
-	// The tool calls the hello service's API like any other Go function.
-	greet, err := functiontool.New(functiontool.Config{
-		Name:        "greet",
-		Description: "Greet a person by name.",
-	}, func(ctx agent.Context, args greetArgs) (greetResult, error) {
-		resp, err := hello.World(ctx, args.Name)
-		if err != nil {
-			return greetResult{}, err
-		}
-		return greetResult{Message: resp.Message}, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	rootAgent, err := llmagent.New(llmagent.Config{
-		Name:        appName,
+	root, err := llmagent.New(llmagent.Config{
+		Name:        "assistant",
 		Model:       model,
-		Instruction: "You are a helpful assistant. Use the greet tool when asked to greet someone. Keep answers brief.",
-		Tools:       []tool.Tool{greet},
+		Instruction: "Answer in one sentence.",
 	})
 	if err != nil {
-		return nil, err
+		log.Fatal(err)
 	}
 
-	r, err := runner.New(runner.Config{
-		AppName:        appName,
-		Agent:          rootAgent,
-		SessionService: sessions,
-	})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /chat", chatHandler(chatToken.Value(), func(ctx context.Context, prompt string) (string, error) {
+		return runTurn(ctx, root, prompt)
+	}))
+	if err := encore.Run(mux); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func runTurn(ctx context.Context, root agent.Agent, prompt string) (string, error) {
+	// Each request gets its own session store.
+	r, err := runner.NewInMemory("assistant", root)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return &Service{runner: r, sessions: sessions}, nil
-}
-
-type ChatParams struct {
-	UserID    string `json:"user_id"`
-	SessionID string `json:"session_id"`
-	Message   string `json:"message"`
-}
-
-type ChatResponse struct {
-	SessionID string `json:"session_id"`
-	Reply     string `json:"reply"`
-}
-
-// Exposes Chat as a public HTTP endpoint at POST /chat.
-//encore:api public method=POST path=/chat
-func (s *Service) Chat(ctx context.Context, p *ChatParams) (*ChatResponse, error) {
-	if p.SessionID == "" {
-		created, err := s.sessions.Create(ctx, &session.CreateRequest{
-			AppName: appName,
-			UserID:  p.UserID,
-		})
+	msg := genai.NewContentFromText(prompt, genai.RoleUser)
+	var reply strings.Builder
+	for event, err := range r.Run(ctx, "demo", "turn", msg, agent.RunConfig{}) {
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		p.SessionID = created.Session.ID()
-	}
-
-	msg := genai.NewContentFromText(p.Message, genai.RoleUser)
-	resp := &ChatResponse{SessionID: p.SessionID}
-	for event, err := range s.runner.Run(ctx, p.UserID, p.SessionID, msg, agent.RunConfig{}) {
-		if err != nil {
-			return nil, err
+		if event.ErrorCode != "" {
+			return "", errors.New("agent returned an error")
 		}
-		if event.Content != nil && event.Author == appName {
-			for _, part := range event.Content.Parts {
-				resp.Reply += part.Text
+		if !event.IsFinalResponse() || event.Content == nil {
+			continue
+		}
+		for _, part := range event.Content.Parts {
+			if part != nil && !part.Thought {
+				reply.WriteString(part.Text)
 			}
 		}
 	}
-	return resp, nil
-}
-```
-
-### 3. Run the agent on a schedule
-
-Create `agent/cron.go` to run the agent once a day:
-
-```go title="agent/cron.go"
-package agent
-
-import (
-	"context"
-
-	"encore.dev/cron"
-	"encore.dev/rlog"
-)
-
-// Runs the agent once a day without a user request. In deployed
-// environments the endpoint is called on this schedule.
-var _ = cron.NewJob("daily-greeting", cron.JobConfig{
-	Title:    "Daily agent run",
-	Every:    24 * cron.Hour,
-	Endpoint: DailyGreeting,
-})
-
-//encore:api private
-func (s *Service) DailyGreeting(ctx context.Context) error {
-	resp, err := s.Chat(ctx, &ChatParams{
-		UserID:  "cron",
-		Message: "Greet the team.",
-	})
-	if err != nil {
-		return err
+	if reply.Len() == 0 {
+		return "", errors.New("agent returned no text")
 	}
-	rlog.Info("daily greeting", "reply", resp.Reply)
-	return nil
+	return reply.String(), nil
+}
+
+func chatHandler(token string, reply func(context.Context, string) (string, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		got := req.Header.Get("Authorization")
+		if subtle.ConstantTimeCompare([]byte(got), []byte("Bearer "+token)) != 1 {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, 4096))
+		if err != nil || strings.TrimSpace(string(body)) == "" {
+			http.Error(w, "Send 1 to 4096 bytes of text", http.StatusBadRequest)
+			return
+		}
+		answer, err := reply(req.Context(), string(body))
+		if err != nil {
+			http.Error(w, "Agent request failed", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		io.WriteString(w, answer)
+	}
 }
 ```
 
-Cron jobs do not run locally or in preview environments. Call the endpoint
-directly to test it.
+### 3. Set local secrets and start the service
 
-### 4. Run the app
-
-Set the API key and start the app:
+Run these commands in the project directory. When prompted, paste your
+Gemini API key. The second secret is a separate, randomly generated token
+that protects the chat route. If you renamed the service, replace
+`assistant` in both secret names with your service name.
 
 ```bash
-encore secret set --type dev,preview,local GoogleAPIKey
+go mod tidy
+encore secret set assistant.GoogleAPIKey
+CHAT_TOKEN=$(openssl rand -hex 32)
+printf %s "$CHAT_TOKEN" | encore secret set assistant.ChatToken
+```
+
+Keep this terminal open for the test requests. Encore stores the local
+values in `secrets.user.toml`. Keep this file out of version control.
+
+In another terminal, start the service from the same directory.
+
+```bash
 encore run
 ```
 
-Running `encore run` starts Postgres, applies the migration and serves the API on
-`localhost:4000`. The local development dashboard at `localhost:9400` shows a
-trace for each request, including the tool call and the session queries.
+### 4. Test the agent
 
-Send a message:
-
-```bash
-curl -X POST localhost:4000/chat \
-  -d '{"user_id":"u1","message":"Say hello to Ada"}'
-```
-
-The response includes a `session_id`. Pass it in the next request to continue
-the conversation:
+Return to the first terminal. The first request should return `401` without
+calling the model. The second should return `200` and a text response.
+Use the port printed by `encore run` if it differs from `4000`.
 
 ```bash
-curl -X POST localhost:4000/chat \
-  -d '{"user_id":"u1","session_id":"<session_id>","message":"Thanks"}'
-```
+curl -i http://api.localhost:4000/chat --data-raw 'Hello'
 
-Trigger the scheduled run:
-
-```bash
-curl -X POST localhost:4000/agent.DailyGreeting
+curl -i http://api.localhost:4000/chat \
+  -H "Authorization: Bearer $CHAT_TOKEN" \
+  -H 'Content-Type: text/plain' \
+  --data-raw 'What is the capital of Sweden?'
 ```
 
 ## Deploy
 
-[Connect your Google Cloud project](https://encore.dev/docs/platform/deploy/own-cloud)
-and push to deploy. Set `GoogleAPIKey` for each environment type you deploy to,
-for example `encore secret set --type prod GoogleAPIKey`. You can also
-[build a Docker image](https://encore.dev/docs/go/self-host/docker-build) and
-run it yourself.
+For a private test deployment, sign in with `encore auth login` and run
+`encore platform link` from your Git repository. Create an environment in
+your [Google Cloud project](https://encore.dev/docs/platform/deploy/gcp)
+or [AWS account](https://encore.dev/docs/platform/deploy/aws). Set both
+[secrets](https://encore.dev/docs/go/primitives/secrets) for that environment
+before deploying. For example, for an environment named `gcp-test`, run
+the following commands and enter the values when prompted.
+
+```bash
+encore secret set --env gcp-test assistant.GoogleAPIKey
+encore secret set --env gcp-test assistant.ChatToken
+```
+
+Use a new chat token for the deployed service. Commit any pending
+configuration changes, push your code and manifests to the linked Git
+remote, and deploy that commit. Run `encore env list` to find the
+deployed gateway URL and repeat the test with the new URL and token.
+
+The example uses a single shared token. Before serving multiple users,
+[authenticate each caller](https://encore.dev/docs/authentication) and
+use their verified identity when selecting an ADK session. For multi-turn
+conversations across requests or replicas, use `runner.New` with a
+persistent session service.
 
 ## Additional resources
 
-- [ADK agent example](https://github.com/encoredev/examples/tree/main/adk-agent):
-  streaming chat, a notes service called from tools, a Pub/Sub subscriber and
-  a cleanup cron job
-- [Encore Go documentation](https://encore.dev/docs/go)
-- [GCP infrastructure provisioned by Encore](https://encore.dev/docs/platform/infrastructure/gcp)
+- [ADK Go quickstart](/get-started/go/)
+- [ADK sessions](/sessions/session/)
+- [Encore Go services](https://encore.dev/docs/go/primitives/services)
 - [Encore on GitHub](https://github.com/encoredev/encore)
