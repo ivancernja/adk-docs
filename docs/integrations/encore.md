@@ -32,7 +32,7 @@ and supplies the model API key at runtime.
 - Go 1.27.4 or later for the SDK versions in this example
 - The [Encore CLI](https://encore.dev/docs/installation)
 - A [Gemini API key](https://aistudio.google.com/app/apikey)
-- `curl` and `openssl` for the local test
+- Git, `curl` and `openssl`
 
 The HTTP service runs locally. Each authorized chat request sends the
 prompt to the Gemini API and may incur charges.
@@ -215,7 +215,9 @@ printf %s "$CHAT_TOKEN" | encore secret set assistant.ChatToken
 ```
 
 Keep this terminal open for the test requests. Encore stores the local
-values in `secrets.user.toml`. Keep this file out of version control.
+values in `secrets.user.toml`. Make sure `git check-ignore secrets.user.toml`
+prints the filename. If it does not, add `secrets.user.toml` to `.gitignore`
+before committing.
 
 In another terminal, start the service from the same directory.
 
@@ -238,25 +240,58 @@ curl -i http://api.localhost:4000/chat \
   --data-raw 'What is the capital of Sweden?'
 ```
 
+If the second request returns `401`, check that `CHAT_TOKEN` is set in the
+shell running `curl`. A `400` indicates an empty or oversized request. For
+a `502`, check the Gemini key, model availability and quota.
+
 ## Deploy
 
-For a private test deployment, sign in with `encore auth login` and run
-`encore platform link` from your Git repository. Create an environment in
-your [Google Cloud project](https://encore.dev/docs/platform/deploy/gcp)
-or [AWS account](https://encore.dev/docs/platform/deploy/aws). Set both
-[secrets](https://encore.dev/docs/go/primitives/secrets) for that environment
-before deploying. For example, for an environment named `gcp-test`, run
-the following commands and enter the values when prompted.
+To deploy to your own [Google Cloud project](https://encore.dev/docs/platform/deploy/gcp),
+you need [Encore Pro or Enterprise](https://encore.dev/pricing). Google
+Cloud bills separately for the resources you create. The HTTP service
+runs on Cloud Run. This example keeps session state in memory and
+doesn't provision a database.
+
+Sign in and link the app from the repository root. Skip the link command
+if your app is already linked. The default setup adds an `encore` Git remote.
+
+```bash
+encore auth login
+encore platform link
+```
+
+In the [dashboard](https://app.encore.dev), connect Google Cloud and create
+an environment named `gcp-test` with **Manual deployment** and **Cloud Run**.
+For [AWS](https://encore.dev/docs/platform/deploy/aws), choose an ECS
+environment and substitute its name below.
+
+Set the environment's [secrets](https://encore.dev/docs/go/primitives/secrets).
+Enter the Gemini key at the prompt. Generate a fresh token for this
+deployment and keep it available for the test.
 
 ```bash
 encore secret set --env gcp-test assistant.GoogleAPIKey
-encore secret set --env gcp-test assistant.ChatToken
+CHAT_TOKEN=$(openssl rand -hex 32)
+printf %s "$CHAT_TOKEN" | encore secret set --env gcp-test assistant.ChatToken
 ```
 
-Use a new chat token for the deployed service. Commit any pending
-configuration changes, push your code and manifests to the linked Git
-remote, and deploy that commit. Run `encore env list` to find the
-deployed gateway URL and repeat the test with the new URL and token.
+For the new module, commit the files below. For an existing app, adjust the
+file list and check the branch's deployment triggers. Push the commit
+before deploying it. Use the connected repository's remote if you linked
+through GitHub.
+
+```bash
+git add .gitignore go.mod go.sum main.go encore.app.json encore.gateway.json encore.service.json
+git diff --cached --stat
+git commit -m "Serve an ADK Go agent through Encore"
+git push encore HEAD:refs/heads/adk-test
+encore deploy new --env gcp-test --commit HEAD --wait
+encore env list
+```
+
+Repeat the two requests from step 4, replacing `http://api.localhost:4000`
+with the `api` gateway URL for `gcp-test`. Expect `401` without the new token
+and `200` with it. Treat the gateway as publicly reachable.
 
 The example uses a single shared token. Before serving multiple users,
 [authenticate each caller](https://encore.dev/docs/authentication) and
